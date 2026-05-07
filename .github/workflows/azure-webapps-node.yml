@@ -1,0 +1,663 @@
+#!/usr/bin/env python3
+"""
+法律条文自动检索工具（单文件版）
+====================================
+内嵌 8 部常用法律 / 135+ 条文，无需额外文件。
+
+用法:
+  python3 law_search_all.py                          # 交互模式
+  python3 law_search_all.py 正当防卫                 # 关键词搜索
+  python3 law_search_all.py -l 刑法 -a 第二十条      # 精确查找
+  python3 law_search_all.py --list 民法典            # 浏览全文
+  python3 law_search_all.py --favorites              # 查看收藏
+  python3 law_search_all.py --laws                   # 法律列表
+  python3 law_search_all.py 正当防卫 --json          # JSON 输出
+"""
+
+import argparse
+import json
+import os
+import re
+import sys
+import textwrap
+from datetime import datetime
+from pathlib import Path
+from typing import Optional
+
+try:
+    import requests
+    HAS_REQUESTS = True
+except ImportError:
+    HAS_REQUESTS = False
+
+try:
+    from rich.console import Console
+    from rich.table import Table
+    from rich.panel import Panel
+    from rich.prompt import Prompt, IntPrompt
+    from rich import box
+    HAS_RICH = True
+except ImportError:
+    HAS_RICH = False
+
+# ── 路径配置 ──────────────────────────────────────────
+
+CACHE_DIR = Path.home() / ".cache" / "law_search"
+CACHE_DIR.mkdir(parents=True, exist_ok=True)
+FAVORITES_FILE = CACHE_DIR / "favorites.json"
+
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                  "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+}
+
+console = Console() if HAS_RICH else None
+
+# ── 内嵌法条库 ────────────────────────────────────────
+
+_LAW_DB_JSON = """[
+  {
+    "law": "中华人民共和国刑法",
+    "short": "刑法",
+    "articles": [
+      {"article": "第一条", "content": "为了惩罚犯罪，保护人民，根据宪法，结合我国同犯罪作斗争的具体经验及实际情况，制定本法。"},
+      {"article": "第二条", "content": "中华人民共和国刑法的任务，是用刑罚同一切犯罪行为作斗争，以保卫国家安全，保卫人民民主专政的政权和社会主义制度，保护国有财产和劳动群众集体所有的财产，保护公民私人所有的财产，保护公民的人身权利、民主权利和其他权利，维护社会秩序、经济秩序，保障社会主义建设事业的顺利进行。"},
+      {"article": "第三条", "content": "法律明文规定为犯罪行为的，依照法律定罪处刑；法律没有明文规定为犯罪行为的，不得定罪处刑。"},
+      {"article": "第四条", "content": "对任何人犯罪，在适用法律上一律平等。不允许任何人有超越法律的特权。"},
+      {"article": "第五条", "content": "刑罚的轻重，应当与犯罪分子所犯罪行和承担的刑事责任相适应。"},
+      {"article": "第十三条", "content": "一切危害国家主权、领土完整和安全，分裂国家、颠覆人民民主专政的政权和推翻社会主义制度，破坏社会秩序和经济秩序，侵犯国有财产或者劳动群众集体所有的财产，侵犯公民私人所有的财产，侵犯公民的人身权利、民主权利和其他权利，以及其他危害社会的行为，依照法律应当受刑罚处罚的，都是犯罪，但是情节显著轻微危害不大的，不认为是犯罪。"},
+      {"article": "第十四条", "content": "明知自己的行为会发生危害社会的结果，并且希望或者放任这种结果发生，因而构成犯罪的，是故意犯罪。故意犯罪，应当负刑事责任。"},
+      {"article": "第十五条", "content": "应当预见自己的行为可能发生危害社会的结果，因为疏忽大意而没有预见，或者已经预见而轻信能够避免，以致发生这种结果的，是过失犯罪。过失犯罪，法律有规定的才负刑事责任。"},
+      {"article": "第十六条", "content": "行为在客观上虽然造成了损害结果，但是不是出于故意或者过失，而是由于不能抗拒或者不能预见的原因所引起的，不是犯罪。"},
+      {"article": "第十七条", "content": "已满十六周岁的人犯罪，应当负刑事责任。已满十四周岁不满十六周岁的人，犯故意杀人、故意伤害致人重伤或者死亡、强奸、抢劫、贩卖毒品、放火、爆炸、投放危险物质罪的，应当负刑事责任。已满十二周岁不满十四周岁的人，犯故意杀人、故意伤害罪，致人死亡或者以特别残忍手段致人重伤造成严重残疾，情节恶劣，经最高人民检察院核准追诉的，应当负刑事责任。对依照前三款规定追究刑事责任的不满十八周岁的人，应当从轻或者减轻处罚。因不满十六周岁不予刑事处罚的，责令其父母或者其他监护人加以管教；在必要的时候，依法进行专门矫治教育。"},
+      {"article": "第十八条", "content": "精神病人在不能辨认或者不能控制自己行为的时候造成危害结果，经法定程序鉴定确认的，不负刑事责任，但是应当责令他的家属或者监护人严加看管和医疗；在必要的时候，由政府强制医疗。间歇性的精神病人在精神正常的时候犯罪，应当负刑事责任。尚未完全丧失辨认或者控制自己行为能力的精神病人犯罪的，应当负刑事责任，但是可以从轻或者减轻处罚。醉酒的人犯罪，应当负刑事责任。"},
+      {"article": "第二十条", "content": "为了使国家、公共利益、本人或者他人的人身、财产和其他权利免受正在进行的不法侵害，而采取的制止不法侵害的行为，对不法侵害人造成损害的，属于正当防卫，不负刑事责任。正当防卫明显超过必要限度造成重大损害的，应当负刑事责任，但是应当减轻或者免除处罚。对正在进行行凶、杀人、抢劫、强奸、绑架以及其他严重危及人身安全的暴力犯罪，采取防卫行为，造成不法侵害人伤亡的，不属于防卫过当，不负刑事责任。"},
+      {"article": "第二十一条", "content": "为了使国家、公共利益、本人或者他人的人身、财产和其他权利免受正在发生的危险，不得已采取的紧急避险行为，造成损害的，不负刑事责任。紧急避险超过必要限度造成不应有的损害的，应当负刑事责任，但是应当减轻或者免除处罚。第一款中关于避免本人危险的规定，不适用于职务上、业务上负有特定责任的人。"},
+      {"article": "第二十二条", "content": "为了犯罪，准备工具、制造条件的，是犯罪预备。对于预备犯，可以比照既遂犯从轻、减轻处罚或者免除处罚。"},
+      {"article": "第二十三条", "content": "已经着手实行犯罪，由于犯罪分子意志以外的原因而未得逞的，是犯罪未遂。对于未遂犯，可以比照既遂犯从轻或者减轻处罚。"},
+      {"article": "第二十四条", "content": "在犯罪过程中，自动放弃犯罪或者自动有效地防止犯罪结果发生的，是犯罪中止。对于中止犯，没有造成损害的，应当免除处罚；造成损害的，应当减轻处罚。"},
+      {"article": "第二十五条", "content": "共同犯罪是指二人以上共同故意犯罪。二人以上共同过失犯罪，不以共同犯罪论处；应当负刑事责任的，按照他们所犯的罪分别处罚。"},
+      {"article": "第二十六条", "content": "组织、领导犯罪集团进行犯罪活动的或者在共同犯罪中起主要作用的，是主犯。三人以上为共同实施犯罪而组成的较为固定的犯罪组织，是犯罪集团。对组织、领导犯罪集团的首要分子，按照集团所犯的全部罪行处罚。对于第三款规定以外的主犯，应当按照其所参与的或者组织、指挥的全部犯罪处罚。"},
+      {"article": "第二十七条", "content": "在共同犯罪中起次要或者辅助作用的，是从犯。对于从犯，应当从轻、减轻处罚或者免除处罚。"},
+      {"article": "第二十八条", "content": "对于被胁迫参加犯罪的，应当按照他的犯罪情节减轻处罚或者免除处罚。"},
+      {"article": "第二十九条", "content": "教唆他人犯罪的，应当按照他在共同犯罪中所起的作用处罚。教唆不满十八周岁的人犯罪的，应当从重处罚。如果被教唆的人没有犯被教唆的罪，对于教唆犯，可以从轻或者减轻处罚。"},
+      {"article": "第三十二条", "content": "刑罚分为主刑和附加刑。"},
+      {"article": "第三十三条", "content": "主刑的种类如下：（一）管制；（二）拘役；（三）有期徒刑；（四）无期徒刑；（五）死刑。"},
+      {"article": "第三十四条", "content": "附加刑的种类如下：（一）罚金；（二）剥夺政治权利；（三）没收财产。附加刑也可以独立适用。"},
+      {"article": "第三十八条", "content": "管制的期限，为三个月以上二年以下。判处管制，可以根据犯罪情况，同时禁止犯罪分子在执行期间从事特定活动，进入特定区域、场所，接触特定的人。对判处管制的犯罪分子，依法实行社区矫正。"},
+      {"article": "第四十二条", "content": "拘役的期限，为一个月以上六个月以下。"},
+      {"article": "第四十五条", "content": "有期徒刑的期限，除本法第五十条、第六十九条规定外，为六个月以上十五年以下。"},
+      {"article": "第四十八条", "content": "死刑只适用于罪行极其严重的犯罪分子。对于应当判处死刑的犯罪分子，如果不是必须立即执行的，可以判处死刑同时宣告缓期二年执行。死刑除依法由最高人民法院判决的以外，都应当报请最高人民法院核准。死刑缓期执行的，可以由高级人民法院判决或者核准。"},
+      {"article": "第四十九条", "content": "犯罪的时候不满十八周岁的人和审判的时候怀孕的妇女，不适用死刑。审判的时候已满七十五周岁的人，不适用死刑，但以特别残忍手段致人死亡的除外。"},
+      {"article": "第五十条", "content": "判处死刑缓期执行的，在死刑缓期执行期间，如果没有故意犯罪，二年期满以后，减为无期徒刑；如果确有重大立功表现，二年期满以后，减为二十五年有期徒刑；如果故意犯罪，情节恶劣的，报请最高人民法院核准后执行死刑；对于故意犯罪未执行死刑的，死刑缓期执行的期间重新计算，并报最高人民法院备案。"},
+      {"article": "第六十七条", "content": "犯罪以后自动投案，如实供述自己的罪行的，是自首。对于自首的犯罪分子，可以从轻或者减轻处罚。其中，犯罪较轻的，可以免除处罚。被采取强制措施的犯罪嫌疑人、被告人和正在服刑的罪犯，如实供述司法机关还未掌握的本人其他罪行的，以自首论。犯罪嫌疑人虽不具有前两款规定的自首情节，但是如实供述自己罪行的，可以从轻处罚；因其如实供述自己罪行，避免特别严重后果发生的，可以减轻处罚。"},
+      {"article": "第六十八条", "content": "犯罪分子有揭发他人犯罪行为，查证属实的，或者提供重要线索，从而得以侦破其他案件等立功表现的，可以从轻或者减轻处罚；有重大立功表现的，可以减轻或者免除处罚。"},
+      {"article": "第七十二条", "content": "对于被判处拘役、三年以下有期徒刑的犯罪分子，同时符合下列条件的，可以宣告缓刑，对其中不满十八周岁的人、怀孕的妇女和已满七十五周岁的人，应当宣告缓刑：（一）犯罪情节较轻；（二）有悔罪表现；（三）没有再犯罪的危险；（四）宣告缓刑对所居住社区没有重大不良影响。"},
+      {"article": "第八十七条", "content": "犯罪经过下列期限不再追诉：（一）法定最高刑为不满五年有期徒刑的，经过五年；（二）法定最高刑为五年以上不满十年有期徒刑的，经过十年；（三）法定最高刑为十年以上有期徒刑的，经过十五年；（四）法定最高刑为无期徒刑、死刑的，经过二十年。如果二十年以后认为必须追诉的，须报请最高人民检察院核准。"},
+      {"article": "第二百三十二条", "content": "故意杀人的，处死刑、无期徒刑或者十年以上有期徒刑；情节较轻的，处三年以上十年以下有期徒刑。"},
+      {"article": "第二百三十三条", "content": "过失致人死亡的，处三年以上七年以下有期徒刑；情节较轻的，处三年以下有期徒刑。本法另有规定的，依照规定。"},
+      {"article": "第二百三十四条", "content": "故意伤害他人身体的，处三年以下有期徒刑、拘役或者管制。犯前款罪，致人重伤的，处三年以上十年以下有期徒刑；致人死亡或者以特别残忍手段致人重伤造成严重残疾的，处十年以上有期徒刑、无期徒刑或者死刑。本法另有规定的，依照规定。"},
+      {"article": "第二百三十六条", "content": "以暴力、胁迫或者其他手段强奸妇女的，处三年以上十年以下有期徒刑。奸淫不满十四周岁的幼女的，以强奸论，从重处罚。"},
+      {"article": "第二百六十三条", "content": "以暴力、胁迫或者其他方法抢劫公私财物的，处三年以上十年以下有期徒刑，并处罚金；有下列情形之一的，处十年以上有期徒刑、无期徒刑或者死刑，并处罚金或者没收财产：（一）入户抢劫的；（二）在公共交通工具上抢劫的；（三）抢劫银行或者其他金融机构的；（四）多次抢劫或者抢劫数额巨大的；（五）抢劫致人重伤、死亡的；（六）冒充军警人员抢劫的；（七）持枪抢劫的；（八）抢劫军用物资或者抢险、救灾、救济物资的。"},
+      {"article": "第二百六十四条", "content": "盗窃公私财物，数额较大的，或者多次盗窃、入户盗窃、携带凶器盗窃、扒窃的，处三年以下有期徒刑、拘役或者管制，并处或者单处罚金；数额巨大或者有其他严重情节的，处三年以上十年以下有期徒刑，并处罚金；数额特别巨大或者有其他特别严重情节的，处十年以上有期徒刑或者无期徒刑，并处罚金或者没收财产。"},
+      {"article": "第二百六十六条", "content": "诈骗公私财物，数额较大的，处三年以下有期徒刑、拘役或者管制，并处或者单处罚金；数额巨大或者有其他严重情节的，处三年以上十年以下有期徒刑，并处罚金；数额特别巨大或者有其他特别严重情节的，处十年以上有期徒刑或者无期徒刑，并处罚金或者没收财产。本法另有规定的，依照规定。"},
+      {"article": "第二百九十三条", "content": "有下列寻衅滋事行为之一，破坏社会秩序的，处五年以下有期徒刑、拘役或者管制：（一）随意殴打他人，情节恶劣的；（二）追逐、拦截、辱骂、恐吓他人，情节恶劣的；（三）强拿硬要或者任意损毁、占用公私财物，情节严重的；（四）在公共场所起哄闹事，造成公共场所秩序严重混乱的。纠集他人多次实施前款行为，严重破坏社会秩序的，处五年以上十年以下有期徒刑，可以并处罚金。"}
+    ]
+  },
+  {
+    "law": "中华人民共和国民法典",
+    "short": "民法典",
+    "articles": [
+      {"article": "第一条", "content": "为了保护民事主体的合法权益，调整民事关系，维护社会和经济秩序，适应中国特色社会主义发展要求，弘扬社会主义核心价值观，根据宪法，制定本法。"},
+      {"article": "第二条", "content": "民法调整平等主体的自然人、法人和非法人组织之间的人身关系和财产关系。"},
+      {"article": "第三条", "content": "民事主体的人身权利、财产权利以及其他合法权益受法律保护，任何组织或者个人不得侵犯。"},
+      {"article": "第四条", "content": "民事主体在民事活动中的法律地位一律平等。"},
+      {"article": "第五条", "content": "民事主体从事民事活动，应当遵循自愿原则，按照自己的意思设立、变更、终止民事法律关系。"},
+      {"article": "第六条", "content": "民事主体从事民事活动，应当遵循公平原则，合理确定各方的权利和义务。"},
+      {"article": "第七条", "content": "民事主体从事民事活动，应当遵循诚信原则，秉持诚实，恪守承诺。"},
+      {"article": "第八条", "content": "民事主体从事民事活动，不得违反法律，不得违背公序良俗。"},
+      {"article": "第九条", "content": "民事主体从事民事活动，应当有利于节约资源、保护生态环境。"},
+      {"article": "第十条", "content": "处理民事纠纷，应当依照法律；法律没有规定的，可以适用习惯，但是不得违背公序良俗。"},
+      {"article": "第十七条", "content": "十八周岁以上的自然人为成年人。不满十八周岁的自然人为未成年人。"},
+      {"article": "第十八条", "content": "成年人为完全民事行为能力人，可以独立实施民事法律行为。十六周岁以上的未成年人，以自己的劳动收入为主要生活来源的，视为完全民事行为能力人。"},
+      {"article": "第十九条", "content": "八周岁以上的未成年人为限制民事行为能力人，实施民事法律行为由其法定代理人代理或者经其法定代理人同意、追认；但是，可以独立实施纯获利益的民事法律行为或者与其年龄、智力相适应的民事法律行为。"},
+      {"article": "第二十条", "content": "不满八周岁的未成年人为无民事行为能力人，由其法定代理人代理实施民事法律行为。"},
+      {"article": "第一百四十三条", "content": "具备下列条件的民事法律行为有效：（一）行为人具有相应的民事行为能力；（二）意思表示真实；（三）不违反法律、行政法规的强制性规定，不违背公序良俗。"},
+      {"article": "第一百四十八条", "content": "一方以欺诈手段，使对方在违背真实意思的情况下实施的民事法律行为，受欺诈方有权请求人民法院或者仲裁机构予以撤销。"},
+      {"article": "第一百四十九条", "content": "第三人实施欺诈行为，使一方在违背真实意思的情况下实施的民事法律行为，对方知道或者应当知道该欺诈行为的，受欺诈方有权请求人民法院或者仲裁机构予以撤销。"},
+      {"article": "第一百五十条", "content": "一方或者第三人以胁迫手段，使对方在违背真实意思的情况下实施的民事法律行为，受胁迫方有权请求人民法院或者仲裁机构予以撤销。"},
+      {"article": "第一百五十一条", "content": "一方利用对方处于危困状态、缺乏判断能力等情形，致使民事法律行为成立时显失公平的，受损害方有权请求人民法院或者仲裁机构予以撤销。"},
+      {"article": "第一百五十三条", "content": "违反法律、行政法规的强制性规定的民事法律行为无效。但是，该强制性规定不导致该民事法律行为无效的除外。违背公序良俗的民事法律行为无效。"},
+      {"article": "第一百五十四条", "content": "行为人与相对人恶意串通，损害他人合法权益的民事法律行为无效。"},
+      {"article": "第一百七十六条", "content": "民事主体依照法律规定或者按照当事人约定，履行民事义务，承担民事责任。"},
+      {"article": "第一百七十九条", "content": "承担民事责任的方式主要有：（一）停止侵害；（二）排除妨碍；（三）消除危险；（四）返还财产；（五）恢复原状；（六）修理、重作、更换；（七）继续履行；（八）赔偿损失；（九）支付违约金；（十）消除影响、恢复名誉；（十一）赔礼道歉。法律规定惩罚性赔偿的，依照其规定。本条规定的承担民事责任的方式，可以单独适用，也可以合并适用。"},
+      {"article": "第一百八十三条", "content": "因保护他人民事权益使自己受到损害的，由侵权人承担民事责任，受益人可以给予适当补偿。没有侵权人、侵权人逃逸或者无力承担民事责任，受害人请求补偿的，受益人应当给予适当补偿。"},
+      {"article": "第一百八十四条", "content": "因自愿实施紧急救助行为造成受助人损害的，救助人不承担民事责任。"},
+      {"article": "第二百零七条", "content": "国家、集体、私人的物权和其他权利人的物权受法律平等保护，任何组织或者个人不得侵犯。"},
+      {"article": "第二百零九条", "content": "不动产物权的设立、变更、转让和消灭，经依法登记，发生效力；未经登记，不发生效力，但是法律另有规定的除外。依法属于国家所有的自然资源，所有权可以不登记。"},
+      {"article": "第二百一十五条", "content": "当事人之间订立有关设立、变更、转让和消灭不动产物权的合同，除法律另有规定或者当事人另有约定外，自合同成立时生效；未办理物权登记的，不影响合同效力。"},
+      {"article": "第二百四十条", "content": "所有权人对自己的不动产或者动产，依法享有占有、使用、收益和处分的权利。"},
+      {"article": "第三百一十一条", "content": "无处分权人将不动产或者动产转让给受让人的，所有权人有权追回；除法律另有规定外，符合下列情形的，受让人取得该不动产或者动产的所有权：（一）受让人受让该不动产或者动产时是善意；（二）以合理的价格转让；（三）转让的不动产或者动产依照法律规定应当登记的已经登记，不需要登记的已经交付给受让人。受让人依据前款规定取得不动产或者动产的所有权的，原所有权人有权向无处分权人请求损害赔偿。"},
+      {"article": "第四百六十五条", "content": "依法成立的合同，受法律保护。依法成立的合同，仅对当事人具有法律约束力，但是法律另有规定的除外。"},
+      {"article": "第四百六十九条", "content": "当事人订立合同，可以采用书面形式、口头形式或者其他形式。书面形式是合同书、信件、电报、电传、传真等可以有形地表现所载内容的形式。以电子数据交换、电子邮件等方式能够有形地表现所载内容，并可以随时调取查用的数据电文，视为书面形式。"},
+      {"article": "第四百九十条", "content": "当事人采用合同书形式订立合同的，自当事人均签名、盖章或者按指印时合同成立。在签名、盖章或者按指印之前，当事人一方已经履行主要义务，对方接受时，该合同成立。"},
+      {"article": "第五百零二条", "content": "依法成立的合同，自成立时生效，但是法律另有规定或者当事人另有约定的除外。依照法律、行政法规的规定，合同应当办理批准等手续的，依照其规定。未办理批准等手续影响合同生效的，不影响合同中履行报批等义务条款以及相关条款的效力。应当办理申请批准等手续的当事人未履行义务的，对方可以请求其承担违反该义务的责任。"},
+      {"article": "第五百零九条", "content": "当事人应当按照约定全面履行自己的义务。当事人应当遵循诚信原则，根据合同的性质、目的和交易习惯履行通知、协助、保密等义务。当事人在履行合同过程中，应当避免浪费资源、污染环境和破坏生态。"},
+      {"article": "第五百七十七条", "content": "当事人一方不履行合同义务或者履行合同义务不符合约定的，应当承担继续履行、采取补救措施或者赔偿损失等违约责任。"},
+      {"article": "第五百八十四条", "content": "当事人一方不履行合同义务或者履行合同义务不符合约定，造成对方损失的，损失赔偿额应当相当于因违约所造成的损失，包括合同履行后可以获得的利益；但是，不得超过违约一方订立合同时预见到或者应当预见到的因违约可能造成的损失。"},
+      {"article": "第一千零四十一条", "content": "婚姻家庭受国家保护。实行婚姻自由、一夫一妻、男女平等的婚姻制度。保护妇女、未成年人、老年人、残疾人的合法权益。"},
+      {"article": "第一千零四十二条", "content": "禁止包办、买卖婚姻和其他干涉婚姻自由的行为。禁止借婚姻索取财物。禁止重婚。禁止有配偶者与他人同居。禁止家庭暴力。禁止家庭成员间的虐待和遗弃。"},
+      {"article": "第一千零四十六条", "content": "结婚应当男女双方完全自愿，不许任何一方对另一方加以强迫，不许任何第三者加以干涉。"},
+      {"article": "第一千零四十七条", "content": "结婚年龄，男不得早于二十二周岁，女不得早于二十周岁。"},
+      {"article": "第一千零六十二条", "content": "夫妻在婚姻关系存续期间所得的下列财产，为夫妻的共同财产，归夫妻共同所有：（一）工资、奖金、劳务报酬；（二）生产、经营、投资的收益；（三）知识产权的收益；（四）继承或者受赠的财产，但是本法第一千零六十三条第三项规定的除外；（五）其他应当归共同所有的财产。夫妻对共同财产，有平等的处理权。"},
+      {"article": "第一千零六十三条", "content": "下列财产为夫妻一方的个人财产：（一）一方的婚前财产；（二）一方因受到人身损害获得的赔偿或者补偿；（三）遗嘱或者赠与合同中确定只归一方的财产；（四）一方专用的生活用品；（五）其他应当归一方的财产。"},
+      {"article": "第一千零七十六条", "content": "夫妻双方自愿离婚的，应当签订书面离婚协议，并亲自到婚姻登记机关申请离婚登记。离婚协议应当载明双方自愿离婚的意思表示和对子女抚养、财产以及债务处理等事项协商一致的意见。"},
+      {"article": "第一千零七十九条", "content": "夫妻一方要求离婚的，可以由有关组织进行调解或者直接向人民法院提起离婚诉讼。人民法院审理离婚案件，应当进行调解；如果感情确已破裂，调解无效的，应当准予离婚。有下列情形之一，调解无效的，应当准予离婚：（一）重婚或者与他人同居；（二）实施家庭暴力或者虐待、遗弃家庭成员；（三）有赌博、吸毒等恶习屡教不改；（四）因感情不和分居满二年；（五）其他导致夫妻感情破裂的情形。一方被宣告失踪，另一方提起离婚诉讼的，应当准予离婚。经人民法院判决不准离婚后，双方又分居满一年，一方再次提起离婚诉讼的，应当准予离婚。"},
+      {"article": "第一千一百二十七条", "content": "遗产按照下列顺序继承：（一）第一顺序：配偶、子女、父母；（二）第二顺序：兄弟姐妹、祖父母、外祖父母。继承开始后，由第一顺序继承人继承，第二顺序继承人不继承；没有第一顺序继承人继承的，由第二顺序继承人继承。本编所称子女，包括婚生子女、非婚生子女、养子女和有扶养关系的继子女。本编所称父母，包括生父母、养父母和有扶养关系的继父母。本编所称兄弟姐妹，包括同父母的兄弟姐妹、同父异母或者同母异父的兄弟姐妹、养兄弟姐妹、有扶养关系的继兄弟姐妹。"},
+      {"article": "第一千一百六十五条", "content": "行为人因过错侵害他人民事权益造成损害的，应当承担侵权责任。依照法律规定推定行为人有过错，其不能证明自己没有过错的，应当承担侵权责任。"},
+      {"article": "第一千一百七十六条", "content": "自愿参加具有一定风险的文体活动，因其他参加者的行为受到损害的，受害人不得请求其他参加者承担侵权责任；但是，其他参加者对损害的发生有故意或者重大过失的除外。活动组织者的责任适用本法第一千一百九十八条至第一千二百零一条的规定。"},
+      {"article": "第一千一百九十八条", "content": "宾馆、商场、银行、车站、机场、体育场馆、娱乐场所等经营场所、公共场所的经营者、管理者或者群众性活动的组织者，未尽到安全保障义务，造成他人损害的，应当承担侵权责任。因第三人的行为造成他人损害的，由第三人承担侵权责任；经营者、管理者或者组织者未尽到安全保障义务的，承担相应的补充责任。经营者、管理者或者组织者承担补充责任后，可以向第三人追偿。"},
+      {"article": "第一千二百二十九条", "content": "因污染环境、破坏生态造成他人损害的，侵权人应当承担侵权责任。"},
+      {"article": "第一千二百四十五条", "content": "饲养的动物造成他人损害的，动物饲养人或者管理人应当承担侵权责任；但是，能够证明损害是因被侵权人故意或者重大过失造成的，可以不承担或者减轻责任。"},
+      {"article": "第一千二百五十三条", "content": "建筑物、构筑物或者其他设施及其搁置物、悬挂物发生脱落、坠落造成他人损害，所有人、管理人或者使用人不能证明自己没有过错的，应当承担侵权责任。所有人、管理人或者使用人赔偿后，有其他责任人的，有权向其他责任人追偿。"}
+    ]
+  },
+  {
+    "law": "中华人民共和国劳动法",
+    "short": "劳动法",
+    "articles": [
+      {"article": "第三条", "content": "劳动者享有平等就业和选择职业的权利、取得劳动报酬的权利、休息休假的权利、获得劳动安全卫生保护的权利、接受职业技能培训的权利、享受社会保险和福利的权利、提请劳动争议处理的权利以及法律规定的其他劳动权利。劳动者应当完成劳动任务，提高职业技能，执行劳动安全卫生规程，遵守劳动纪律和职业道德。"},
+      {"article": "第三十六条", "content": "国家实行劳动者每日工作时间不超过八小时、平均每周工作时间不超过四十四小时的工时制度。"},
+      {"article": "第三十八条", "content": "用人单位应当保证劳动者每周至少休息一日。"},
+      {"article": "第四十条", "content": "用人单位在下列节日期间应当依法安排劳动者休假：（一）元旦；（二）春节；（三）国际劳动节；（四）国庆节；（五）法律、法规规定的其他休假节日。"},
+      {"article": "第四十一条", "content": "用人单位由于生产经营需要，经与工会和劳动者协商后可以延长工作时间，一般每日不得超过一小时；因特殊原因需要延长工作时间的，在保障劳动者身体健康的条件下延长工作时间每日不得超过三小时，但是每月不得超过三十六小时。"},
+      {"article": "第四十四条", "content": "有下列情形之一的，用人单位应当按照下列标准支付高于劳动者正常工作时间工资的工资报酬：（一）安排劳动者延长工作时间的，支付不低于工资的百分之一百五十的工资报酬；（二）休息日安排劳动者工作又不能安排补休的，支付不低于工资的百分之二百的工资报酬；（三）法定休假日安排劳动者工作的，支付不低于工资的百分之三百的工资报酬。"},
+      {"article": "第四十八条", "content": "国家实行最低工资保障制度。最低工资的具体标准由省、自治区、直辖市人民政府规定，报国务院备案。用人单位支付劳动者的工资不得低于当地最低工资标准。"},
+      {"article": "第五十条", "content": "工资应当以货币形式按月支付给劳动者本人。不得克扣或者无故拖欠劳动者的工资。"},
+      {"article": "第五十一条", "content": "劳动者在法定休假日和婚丧假期间以及依法参加社会活动期间，用人单位应当依法支付工资。"},
+      {"article": "第七十二条", "content": "社会保险基金按照保险类型确定资金来源，逐步实行社会统筹。用人单位和劳动者必须依法参加社会保险，缴纳社会保险费。"},
+      {"article": "第七十三条", "content": "劳动者在下列情形下，依法享受社会保险待遇：（一）退休；（二）患病、负伤；（三）因工伤残或者患职业病；（四）失业；（五）生育。劳动者死亡后，其遗属依法享受遗属津贴。劳动者享受社会保险待遇的条件和标准由法律、法规规定。劳动者享受的社会保险金必须按时足额支付。"}
+    ]
+  },
+  {
+    "law": "中华人民共和国劳动合同法",
+    "short": "劳动合同法",
+    "articles": [
+      {"article": "第十条", "content": "建立劳动关系，应当订立书面劳动合同。已建立劳动关系，未同时订立书面劳动合同的，应当自用工之日起一个月内订立书面劳动合同。用人单位与劳动者在用工前订立劳动合同的，劳动关系自用工之日起建立。"},
+      {"article": "第十四条", "content": "无固定期限劳动合同，是指用人单位与劳动者约定无确定终止时间的劳动合同。用人单位与劳动者协商一致，可以订立无固定期限劳动合同。有下列情形之一，劳动者提出或者同意续订、订立劳动合同的，除劳动者提出订立固定期限劳动合同外，应当订立无固定期限劳动合同：（一）劳动者在该用人单位连续工作满十年的；（二）用人单位初次实行劳动合同制度或者国有企业改制重新订立劳动合同时，劳动者在该用人单位连续工作满十年且距法定退休年龄不足十年的；（三）连续订立二次固定期限劳动合同，且劳动者没有本法第三十九条和第四十条第一项、第二项规定的情形，续订劳动合同的。"},
+      {"article": "第十九条", "content": "劳动合同期限三个月以上不满一年的，试用期不得超过一个月；劳动合同期限一年以上不满三年的，试用期不得超过二个月；三年以上固定期限和无固定期限的劳动合同，试用期不得超过六个月。同一用人单位与同一劳动者只能约定一次试用期。以完成一定工作任务为期限的劳动合同或者劳动合同期限不满三个月的，不得约定试用期。"},
+      {"article": "第三十八条", "content": "用人单位有下列情形之一的，劳动者可以解除劳动合同：（一）未按照劳动合同约定提供劳动保护或者劳动条件的；（二）未及时足额支付劳动报酬的；（三）未依法为劳动者缴纳社会保险费的；（四）用人单位的规章制度违反法律、法规的规定，损害劳动者权益的；（五）因本法第二十六条第一款规定的情形致使劳动合同无效的；（六）法律、行政法规规定劳动者可以解除劳动合同的其他情形。"},
+      {"article": "第四十七条", "content": "经济补偿按劳动者在本单位工作的年限，每满一年支付一个月工资的标准向劳动者支付。六个月以上不满一年的，按一年计算；不满六个月的，向劳动者支付半个月工资的经济补偿。劳动者月工资高于用人单位所在直辖市、设区的市级人民政府公布的本地区上年度职工月平均工资三倍的，向其支付经济补偿的标准按职工月平均工资三倍的数额支付，向其支付经济补偿的年限最高不超过十二年。本条所称月工资是指劳动者在劳动合同解除或者终止前十二个月的平均工资。"},
+      {"article": "第八十二条", "content": "用人单位自用工之日起超过一个月不满一年未与劳动者订立书面劳动合同的，应当向劳动者每月支付二倍的工资。用人单位违反本法规定不与劳动者订立无固定期限劳动合同的，自应当订立无固定期限劳动合同之日起向劳动者每月支付二倍的工资。"},
+      {"article": "第八十七条", "content": "用人单位违反本法规定解除或者终止劳动合同的，应当依照本法第四十七条规定的经济补偿标准的二倍向劳动者支付赔偿金。"}
+    ]
+  },
+  {
+    "law": "中华人民共和国消费者权益保护法",
+    "short": "消费者权益保护法",
+    "articles": [
+      {"article": "第七条", "content": "消费者在购买、使用商品和接受服务时享有人身、财产安全不受损害的权利。消费者有权要求经营者提供的商品和服务，符合保障人身、财产安全的要求。"},
+      {"article": "第八条", "content": "消费者享有知悉其购买、使用的商品或者接受的服务的真实情况的权利。消费者有权根据商品或者服务的不同情况，要求经营者提供商品的价格、产地、生产者、用途、性能、规格、等级、主要成份、生产日期、有效期限、检验合格证明、使用方法说明书、售后服务，或者服务的内容、规格、费用等有关情况。"},
+      {"article": "第九条", "content": "消费者享有自主选择商品或者服务的权利。消费者有权自主选择提供商品或者服务的经营者，自主选择商品品种或者服务方式，自主决定购买或者不购买任何一种商品、接受或者不接受任何一项服务。"},
+      {"article": "第十条", "content": "消费者享有公平交易的权利。消费者在购买商品或者接受服务时，有权获得质量保障、价格合理、计量正确等公平交易条件，有权拒绝经营者的强制交易行为。"},
+      {"article": "第十一条", "content": "消费者因购买、使用商品或者接受服务受到人身、财产损害的，享有依法获得赔偿的权利。"},
+      {"article": "第二十条", "content": "经营者向消费者提供有关商品或者服务的质量、性能、用途、有效期限等信息，应当真实、全面，不得作虚假或者引人误解的宣传。"},
+      {"article": "第二十五条", "content": "经营者采用网络、电视、电话、邮购等方式销售商品，消费者有权自收到商品之日起七日内退货，且无需说明理由，但下列商品除外：（一）消费者定作的；（二）鲜活易腐的；（三）在线下载或者消费者拆封的音像制品、计算机软件等数字化商品；（四）交付的报纸、期刊。除前款所列商品外，其他根据商品性质并经消费者在购买时确认不宜退货的商品，不适用无理由退货。"},
+      {"article": "第五十五条", "content": "经营者提供商品或者服务有欺诈行为的，应当按照消费者的要求增加赔偿其受到的损失，增加赔偿的金额为消费者购买商品的价款或者接受服务的费用的三倍；增加赔偿的金额不足五百元的，为五百元。法律另有规定的，依照其规定。"}
+    ]
+  },
+  {
+    "law": "中华人民共和国个人信息保护法",
+    "short": "个人信息保护法",
+    "articles": [
+      {"article": "第四条", "content": "个人信息是以电子或者其他方式记录的与已识别或者可识别的自然人有关的各种信息，不包括匿名化处理后的信息。个人信息的处理包括个人信息的收集、存储、使用、加工、传输、提供、公开、删除等。"},
+      {"article": "第五条", "content": "处理个人信息应当遵循合法、正当、必要和诚信原则，不得通过误导、欺诈、胁迫等方式处理个人信息。"},
+      {"article": "第六条", "content": "处理个人信息应当具有明确、合理的目的，并应当与处理目的直接相关，采取对个人权益影响最小的方式。收集个人信息，应当限于实现处理目的的最小范围，不得过度收集个人信息。"},
+      {"article": "第十三条", "content": "符合下列情形之一的，个人信息处理者方可处理个人信息：（一）取得个人的同意；（二）为订立、履行个人作为一方当事人的合同所必需，或者按照依法制定的劳动规章制度和依法签订的集体合同实施人力资源管理所必需；（三）为履行法定职责或者法定义务所必需；（四）为应对突发公共卫生事件，或者紧急情况下为保护自然人的生命健康和财产安全所必需；（五）为公共利益实施新闻报道、舆论监督等行为，在合理的范围内处理个人信息；（六）依照本法规定在合理的范围内处理个人自行公开或者其他已经合法公开的个人信息；（七）法律、行政法规规定的其他情形。"},
+      {"article": "第十四条", "content": "基于个人同意处理个人信息的，该同意应当由个人在充分知情的前提下自愿、明确作出。法律、行政法规规定处理个人信息应当取得个人单独同意或者书面同意的，从其规定。"},
+      {"article": "第十五条", "content": "基于个人同意处理个人信息的，个人有权撤回其同意。个人信息处理者应当提供便捷的撤回同意的方式。"},
+      {"article": "第四十四条", "content": "个人对其个人信息的处理享有知情权、决定权，有权限制或者拒绝他人对其个人信息进行处理；法律、行政法规另有规定的除外。"},
+      {"article": "第四十七条", "content": "有下列情形之一的，个人信息处理者应当主动删除个人信息；个人信息处理者未删除的，个人有权请求删除：（一）处理目的已实现、无法实现或者为实现处理目的不再必要；（二）个人信息处理者停止提供产品或者服务，或者保存期限已届满；（三）个人撤回同意；（四）个人信息处理者违反法律、行政法规或者违反约定处理个人信息；（五）法律、行政法规规定的其他情形。"},
+      {"article": "第六十九条", "content": "处理个人信息侵害个人信息权益造成损害，个人信息处理者不能证明自己没有过错的，应当承担损害赔偿等侵权责任。"}
+    ]
+  },
+  {
+    "law": "中华人民共和国网络安全法",
+    "short": "网络安全法",
+    "articles": [
+      {"article": "第二十一条", "content": "国家实行网络安全等级保护制度。网络运营者应当按照网络安全等级保护制度的要求，履行下列安全保护义务：（一）制定内部安全管理制度和操作规程，确定网络安全负责人，落实网络安全保护责任；（二）采取防范计算机病毒和网络攻击、网络侵入等危害网络安全行为的技术措施；（三）采取监测、记录网络运行状态、网络安全事件的技术措施，并按照规定留存相关的网络日志不少于六个月；（四）采取数据分类、重要数据备份和加密等措施；（五）法律、行政法规规定的其他义务。"},
+      {"article": "第四十一条", "content": "网络运营者收集、使用个人信息，应当遵循合法、正当、必要的原则，公开收集、使用规则，明示收集、使用信息的目的、方式和范围，并经被收集者同意。"},
+      {"article": "第四十二条", "content": "网络运营者不得泄露、篡改、毁损其收集的个人信息；未经被收集者同意，不得向他人提供个人信息。但是，经过处理无法识别特定个人且不能复原的除外。"},
+      {"article": "第四十四条", "content": "任何个人和组织不得窃取或者以其他非法方式获取个人信息，不得非法出售或者非法向他人提供个人信息。"}
+    ]
+  },
+  {
+    "law": "中华人民共和国数据安全法",
+    "short": "数据安全法",
+    "articles": [
+      {"article": "第三条", "content": "本法所称数据，是指任何以电子或者其他方式对信息的记录。数据处理，包括数据的收集、存储、使用、加工、传输、提供、公开等。数据安全，是指通过采取必要措施，确保数据处于有效保护和合法利用的状态，以及具备保障持续安全状态的能力。"},
+      {"article": "第二十七条", "content": "开展数据处理活动应当依照法律、法规的规定，建立健全全流程数据安全管理制度，组织开展数据安全教育培训，采取相应的技术措施和其他必要措施，保障数据安全。利用互联网等信息网络开展数据处理活动，应当在网络安全等级保护制度的基础上，履行上述数据安全保护义务。"}
+    ]
+  }
+]
+"""
+
+def load_local_db() -> dict:
+    """加载内嵌法条库，返回 {短名称: {full_name, articles}}"""
+    try:
+        data = json.loads(_LAW_DB_JSON)
+        db = {}
+        for law in data:
+            short = law.get("short", law.get("law", ""))
+            db[short] = {
+                "full_name": law.get("law", short),
+                "articles": law.get("articles", []),
+            }
+            full = law.get("law", "")
+            if full and full != short:
+                db[full] = db[short]
+            if full.startswith("中华人民共和国"):
+                stripped = full.replace("中华人民共和国", "")
+                if stripped not in db:
+                    db[stripped] = db[short]
+        return db
+    except Exception as e:
+        print(f"警告: 加载内嵌法条库失败: {e}", file=sys.stderr)
+        return {}
+
+
+# ── 搜索引擎 ──────────────────────────────────────────
+
+class LawSearchEngine:
+
+    def __init__(self):
+        self.db = load_local_db()
+        self.favorites = self._load_favorites()
+
+    def _load_favorites(self) -> list:
+        if FAVORITES_FILE.exists():
+            try:
+                return json.loads(FAVORITES_FILE.read_text("utf-8"))
+            except Exception:
+                pass
+        return []
+
+    def _save_favorites(self):
+        FAVORITES_FILE.write_text(
+            json.dumps(self.favorites, ensure_ascii=False, indent=2), "utf-8"
+        )
+
+    def add_favorite(self, law: str, article: str, content: str):
+        self.favorites = [
+            f for f in self.favorites
+            if not (f["law"] == law and f["article"] == article)
+        ]
+        self.favorites.append({
+            "law": law, "article": article,
+            "content": content[:500],
+            "added_at": datetime.now().isoformat(),
+        })
+        self._save_favorites()
+
+    def remove_favorite(self, index: int) -> bool:
+        if 0 <= index < len(self.favorites):
+            self.favorites.pop(index)
+            self._save_favorites()
+            return True
+        return False
+
+    def _resolve_law(self, name: str) -> Optional[dict]:
+        if name in self.db:
+            return self.db[name]
+        prefixed = f"中华人民共和国{name}"
+        if prefixed in self.db:
+            return self.db[prefixed]
+        for key, val in self.db.items():
+            if name in key or key in name:
+                return val
+        return None
+
+    def search_keyword(self, keyword: str, limit: int = 30) -> list:
+        results = []
+        seen = set()
+        for law_key, law_data in self.db.items():
+            if law_key != law_data["full_name"] and law_key != law_data.get("full_name", "").replace("中华人民共和国", ""):
+                continue
+            for art in law_data["articles"]:
+                if keyword in art["content"] or keyword in art["article"]:
+                    dedup_key = (law_data["full_name"], art["article"])
+                    if dedup_key not in seen:
+                        seen.add(dedup_key)
+                        results.append({
+                            "law": law_data["full_name"],
+                            "article": art["article"],
+                            "content": art["content"],
+                            "source": "本地法条库",
+                        })
+                        if len(results) >= limit:
+                            return results
+        return results
+
+    def find_article(self, law_name: str, article_num: str) -> Optional[dict]:
+        article_num = article_num.strip()
+        if not article_num.startswith("第"):
+            article_num = f"第{article_num}条"
+        entry = self._resolve_law(law_name)
+        if not entry:
+            return None
+        for art in entry["articles"]:
+            if art["article"] == article_num:
+                return {"law": entry["full_name"], "article": art["article"], "content": art["content"]}
+        return None
+
+    def get_law_articles(self, law_name: str) -> list:
+        entry = self._resolve_law(law_name)
+        return entry["articles"] if entry else []
+
+    def list_laws(self) -> list:
+        seen = set()
+        laws = []
+        for key, val in self.db.items():
+            full = val["full_name"]
+            if full not in seen:
+                seen.add(full)
+                laws.append((key, full, len(val["articles"])))
+        return laws
+
+    def search_online(self, keyword: str, limit: int = 10) -> list:
+        if not HAS_REQUESTS:
+            return []
+        results = []
+        try:
+            url = "https://flk.npc.gov.cn/api/"
+            params = {
+                "searchType": "title;vague", "title": keyword,
+                "sort": "pn:1", "page": 1, "size": min(limit, 10), "type": "flfg",
+            }
+            resp = requests.get(url, params=params, headers=HEADERS, timeout=10)
+            if resp.ok:
+                data = resp.json()
+                items = data.get("result", {}).get("data", [])
+                if isinstance(items, dict):
+                    items = items.get("data", [])
+                for item in (items or [])[:limit]:
+                    title = re.sub(r"<[^>]+>", "", str(item.get("title", "")))
+                    results.append({
+                        "law": title, "article": "",
+                        "content": re.sub(r"<[^>]+>", "", str(item.get("summary", "")))[:300],
+                        "source": "国家法律法规数据库",
+                    })
+        except Exception:
+            pass
+        return results
+
+
+# ── 显示函数 ──────────────────────────────────────────
+
+def _print(msg):
+    if console:
+        console.print(msg)
+    else:
+        print(re.sub(r"\[/?[^\]]+\]", "", msg))
+
+def show_results(results: list):
+    if not results:
+        _print("[yellow]未找到相关法条。[/yellow]" if HAS_RICH else "未找到相关法条。")
+        return
+    if console:
+        table = Table(title="🔍 搜索结果", box=box.ROUNDED, show_lines=True, title_style="bold cyan")
+        table.add_column("#", style="dim", width=4, justify="center")
+        table.add_column("法律名称", style="bold green", min_width=16)
+        table.add_column("条文", style="yellow", width=8)
+        table.add_column("内容摘要", style="white", min_width=50)
+        table.add_column("来源", style="dim cyan", width=10)
+        for i, r in enumerate(results, 1):
+            c = r["content"][:120] + "…" if len(r["content"]) > 120 else r["content"]
+            table.add_row(str(i), r["law"], r.get("article", "-"), c, r.get("source", ""))
+        console.print(table)
+    else:
+        for i, r in enumerate(results, 1):
+            c = r["content"][:150] + "…" if len(r["content"]) > 150 else r["content"]
+            print(f"\n[{i}] {r['law']}  {r.get('article', '')}\n    {c}")
+
+def show_article(law_name: str, article: dict):
+    if console:
+        console.print(Panel(f"[bold]{article['article']}[/bold]\n\n{article['content']}",
+                            title=f"📖 {law_name}", border_style="green", padding=(1, 2)))
+    else:
+        print(f"\n{'='*60}\n📖 {law_name} — {article['article']}\n{'='*60}\n{article['content']}\n{'='*60}")
+
+def show_articles_list(law_name: str, articles: list):
+    if not articles:
+        _print(f"[yellow]未能获取「{law_name}」的条文。[/yellow]" if HAS_RICH else f"未能获取「{law_name}」的条文。")
+        return
+    if console:
+        console.print(f"\n[bold green]📖 {law_name}[/bold green] — 共 [cyan]{len(articles)}[/cyan] 条\n")
+        for art in articles:
+            c = art["content"][:200] + "…" if len(art["content"]) > 200 else art["content"]
+            console.print(f"  [yellow]{art['article']}[/yellow]  {c}")
+    else:
+        print(f"\n📖 {law_name} — 共 {len(articles)} 条\n")
+        for art in articles:
+            c = art["content"][:200] + "…" if len(art["content"]) > 200 else art["content"]
+            print(f"  {art['article']}  {c}")
+
+def show_favorites(favs: list):
+    if not favs:
+        _print("[yellow]收藏夹为空。[/yellow]" if HAS_RICH else "收藏夹为空。")
+        return
+    if console:
+        table = Table(title="⭐ 收藏夹", box=box.ROUNDED, show_lines=True)
+        table.add_column("#", width=4, justify="center")
+        table.add_column("法律", style="bold green")
+        table.add_column("条文", style="yellow")
+        table.add_column("内容摘要", style="white", min_width=40)
+        table.add_column("收藏时间", style="dim")
+        for i, f in enumerate(favs, 1):
+            c = f.get("content", "")[:80] + "…" if len(f.get("content", "")) > 80 else f.get("content", "")
+            table.add_row(str(i), f["law"], f.get("article", "-"), c, f.get("added_at", "")[:10])
+        console.print(table)
+    else:
+        for i, f in enumerate(favs, 1):
+            print(f"[{i}] {f['law']} — {f.get('article', '-')}")
+
+
+# ── 交互模式 ──────────────────────────────────────────
+
+def _ask_int(prompt: str, default: int) -> int:
+    try:
+        if console:
+            return IntPrompt.ask(prompt, default=default)
+        else:
+            v = input(f"{prompt} [{default}]: ").strip()
+            return int(v) if v else default
+    except (ValueError, EOFError):
+        return default
+
+def interactive(engine: LawSearchEngine):
+    if console:
+        console.print(Panel(
+            "[bold]法律条文自动检索工具[/bold]\n\n"
+            "用法:\n"
+            "  [cyan]关键词[/cyan]              搜索相关法条\n"
+            "  [cyan]法律名 条文号[/cyan]        精确定位  (如: 刑法 第二十条)\n"
+            "  [cyan]list 法律名[/cyan]          浏览法律全文\n"
+            "  [cyan]laws[/cyan]                 显示支持的法律\n"
+            "  [cyan]fav / fav add / fav rm N[/cyan]  收藏夹操作\n"
+            "  [cyan]quit[/cyan]                 退出",
+            title="🏛️ 法律检索", border_style="blue",
+        ))
+    else:
+        print("法律条文检索工具 — 输入关键词搜索，quit 退出\n")
+
+    last = None
+    while True:
+        try:
+            prompt = "\n[bold blue]法律检索>[/bold blue] " if HAS_RICH else "\n法律检索> "
+            user = (console.input(prompt) if console else input(prompt)).strip()
+        except (EOFError, KeyboardInterrupt):
+            break
+        if not user:
+            continue
+        if user.lower() in ("quit", "exit", "q", "退出"):
+            break
+        if user.lower() in ("help", "h", "帮助"):
+            _print("[bold]命令:[/bold]  关键词 | 法律名 条文号 | list 法律名 | laws | fav | quit")
+            continue
+        if user.lower() == "laws":
+            for short, full, count in engine.list_laws():
+                _print(f"  [cyan]{short}[/cyan] → {full}  ({count} 条)")
+            continue
+        if user.lower().startswith("fav"):
+            parts = user.split()
+            if len(parts) == 1:
+                show_favorites(engine.favorites)
+            elif parts[1] == "add" and last:
+                if isinstance(last, dict) and last.get("content"):
+                    engine.add_favorite(last["law"], last.get("article", ""), last["content"])
+                    _print("[green]✓ 已收藏[/green]")
+                elif isinstance(last, list) and last:
+                    idx = _ask_int(f"收藏哪条? (1-{len(last)})", 1)
+                    if 1 <= idx <= len(last):
+                        r = last[idx - 1]
+                        engine.add_favorite(r["law"], r.get("article", ""), r["content"])
+                        _print("[green]✓ 已收藏[/green]")
+            elif parts[1] == "rm" and len(parts) > 2:
+                try:
+                    if engine.remove_favorite(int(parts[2]) - 1):
+                        _print("[green]✓ 已删除[/green]")
+                except ValueError:
+                    pass
+            continue
+        if user.lower().startswith("list "):
+            name = user[5:].strip()
+            arts = engine.get_law_articles(name)
+            show_articles_list(name, arts)
+            last = arts
+            continue
+        m = re.match(r'^(.+?)\s+(第?[一二三四五六七八九十百千零\d]+条?)$', user)
+        if m:
+            law_name, art_num = m.group(1).strip(), m.group(2).strip()
+            result = engine.find_article(law_name, art_num)
+            if result:
+                show_article(law_name, result)
+                last = result
+            else:
+                online = engine.search_online(user, 5)
+                if online:
+                    show_results(online)
+                    last = online
+                else:
+                    _print(f"[yellow]未找到「{law_name} {art_num}」[/yellow]" if HAS_RICH else f"未找到「{law_name} {art_num}」")
+            continue
+        results = engine.search_keyword(user)
+        if not results:
+            _print("[dim]本地库未命中，尝试在线检索...[/dim]" if HAS_RICH else "尝试在线检索...")
+            results = engine.search_online(user)
+        show_results(results)
+        last = results
+
+
+# ── CLI 入口 ──────────────────────────────────────────
+
+def main():
+    p = argparse.ArgumentParser(
+        description="法律条文自动检索工具",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=textwrap.dedent("""\
+        示例:
+          %(prog)s                            # 交互模式
+          %(prog)s 正当防卫                   # 关键词搜索
+          %(prog)s -l 刑法 -a 第二十条        # 精确查找
+          %(prog)s --list 民法典              # 浏览全文
+          %(prog)s --favorites                # 查看收藏
+        """),
+    )
+    p.add_argument("keyword", nargs="*", help="搜索关键词")
+    p.add_argument("-l", "--law", help="法律名称")
+    p.add_argument("-a", "--article", help="条文号 (如: 第二十条)")
+    p.add_argument("--list", metavar="LAW", help="浏览某部法律的全部条文")
+    p.add_argument("--favorites", action="store_true", help="查看收藏夹")
+    p.add_argument("--laws", action="store_true", help="显示支持的法律列表")
+    p.add_argument("-n", "--limit", type=int, default=30, help="结果数量限制")
+    p.add_argument("--json", action="store_true", help="输出 JSON")
+    p.add_argument("--online", action="store_true", help="强制在线检索")
+
+    args = p.parse_args()
+    engine = LawSearchEngine()
+
+    if len(sys.argv) == 1:
+        interactive(engine)
+        return
+
+    def _output(data):
+        if args.json:
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+            return True
+        return False
+
+    if args.favorites:
+        if _output(engine.favorites):
+            return
+        show_favorites(engine.favorites)
+        return
+
+    if args.laws:
+        laws = engine.list_laws()
+        if _output([{"short": s, "full": f, "count": c} for s, f, c in laws]):
+            return
+        if console:
+            t = Table(title="📚 支持的法律", box=box.SIMPLE)
+            t.add_column("简称", style="cyan")
+            t.add_column("全称", style="white")
+            t.add_column("条文数", justify="right", style="dim")
+            for s, f, c in laws:
+                t.add_row(s, f, str(c))
+            console.print(t)
+        else:
+            for s, f, c in laws:
+                print(f"  {s} → {f}  ({c}条)")
+        return
+
+    if args.list:
+        arts = engine.get_law_articles(args.list)
+        if _output(arts):
+            return
+        show_articles_list(args.list, arts)
+        return
+
+    if args.law and args.article:
+        result = engine.find_article(args.law, args.article)
+        if result:
+            if _output(result):
+                return
+            show_article(args.law, result)
+        else:
+            print(f"未找到「{args.law} {args.article}」")
+            sys.exit(1)
+        return
+
+    if args.keyword:
+        kw = " ".join(args.keyword)
+        if args.online:
+            results = engine.search_online(kw, args.limit)
+        else:
+            results = engine.search_keyword(kw, args.limit)
+            if not results:
+                results = engine.search_online(kw, args.limit)
+        if _output(results):
+            return
+        show_results(results)
+        return
+
+    if args.law:
+        arts = engine.get_law_articles(args.law)
+        if _output(arts):
+            return
+        show_articles_list(args.law, arts)
+        return
+
+    p.print_help()
+
+if __name__ == "__main__":
+    main()
